@@ -1,0 +1,14 @@
+{
+  "name": "teen-patti-poker-server",
+  "version": "1.0.0",
+  "description": "Authoritative 3-Card Indian Poker (Teen Patti) Node.js + Socket.IO v4 server",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  }
+}
