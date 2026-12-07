@@ -1,8 +1,11 @@
+using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Text;
 using TMPro;
 using UnityEngine;
 using UnityEngine.EventSystems;
+using UnityEngine.Networking;
 using UnityEngine.UI;
 
 /// <summary>
@@ -18,6 +21,50 @@ public class TeenPattiUIManager : MonoBehaviour
     private AudioSource audioSource;
     private AudioClip dealClip;
     private TMP_FontAsset font;
+
+    private const string SessionTokenKey = "TP_SessionToken";
+    private const string SessionEmailKey = "TP_SessionEmail";
+    private const string SessionNameKey = "TP_SessionName";
+    private const string SessionExpiryKey = "TP_SessionExpiryMs";
+
+    [Serializable]
+    private class MagicLinkResponse
+    {
+        public bool ok;
+        public bool emailSent;
+        public string devMagicLink;
+        public string token;
+        public string message;
+        public string error;
+    }
+
+    [Serializable]
+    private class VerifyResponse
+    {
+        public bool ok;
+        public string sessionToken;
+        public string email;
+        public string playerName;
+        public long expiresAt;
+        public string error;
+    }
+
+    [Serializable]
+    private class SessionCheckResponse
+    {
+        public bool valid;
+        public string email;
+        public string playerName;
+        public long expiresAt;
+    }
+
+    // Auth Panel (Passwordless Email Magic Link)
+    private GameObject authPanel;
+    private TMP_InputField emailInput;
+    private TextMeshProUGUI authStatusText;
+    private Button sendLinkBtn;
+    private Button devLoginBtn;
+    private string pendingDevToken;
 
     // Lobby UI
     private GameObject lobbyPanel;
@@ -65,7 +112,7 @@ public class TeenPattiUIManager : MonoBehaviour
         LoadAssets();
         EnsureEventSystem();
         BuildUI();
-        ShowLobby();
+        StartCoroutine(InitializeAuthSessionRoutine());
     }
 
     private void LoadAssets()
@@ -96,6 +143,7 @@ public class TeenPattiUIManager : MonoBehaviour
             activeController = null;
         }
 
+        if (authPanel != null) authPanel.SetActive(false);
         if (lobbyPanel != null) lobbyPanel.SetActive(true);
         if (tablePanel != null) tablePanel.SetActive(false);
         if (startNowButton != null) startNowButton.gameObject.SetActive(false);
@@ -157,7 +205,179 @@ public class TeenPattiUIManager : MonoBehaviour
     private string GetEnteredPlayerName()
     {
         string raw = nameInput != null ? nameInput.text.Trim() : "";
-        return string.IsNullOrEmpty(raw) ? $"Player_{Random.Range(1000, 9999)}" : raw;
+        return string.IsNullOrEmpty(raw) ? $"Player_{UnityEngine.Random.Range(1000, 9999)}" : raw;
+    }
+
+    private string GetServerBaseUrl()
+    {
+        return serverUrlInput != null && !string.IsNullOrWhiteSpace(serverUrlInput.text)
+            ? serverUrlInput.text.Trim().TrimEnd('/')
+            : "https://games.industriallogicmagic.com";
+    }
+
+    private IEnumerator InitializeAuthSessionRoutine()
+    {
+        string urlToken = ExtractQueryParam(Application.absoluteURL, "token");
+        if (!string.IsNullOrEmpty(urlToken))
+        {
+            ShowAuthPanel("Verifying magic login link...");
+            yield return StartCoroutine(VerifyMagicTokenRoutine(urlToken));
+            yield break;
+        }
+
+        string savedToken = PlayerPrefs.GetString(SessionTokenKey, "");
+        string savedExpiryStr = PlayerPrefs.GetString(SessionExpiryKey, "0");
+        long.TryParse(savedExpiryStr, out long savedExpiryMs);
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        if (!string.IsNullOrEmpty(savedToken) && savedExpiryMs > nowMs)
+        {
+            string savedName = PlayerPrefs.GetString(SessionNameKey, "");
+            if (nameInput != null && !string.IsNullOrEmpty(savedName))
+            {
+                nameInput.text = savedName;
+            }
+            ShowLobby();
+            yield break;
+        }
+
+        ShowAuthPanel("Enter your email to receive a passwordless login link (8-hour session).");
+    }
+
+    private void ShowAuthPanel(string statusMessage)
+    {
+        if (activeController != null)
+        {
+            activeController.LeaveTable();
+            activeController = null;
+        }
+        if (authPanel != null) authPanel.SetActive(true);
+        if (lobbyPanel != null) lobbyPanel.SetActive(false);
+        if (tablePanel != null) tablePanel.SetActive(false);
+        if (devLoginBtn != null) devLoginBtn.gameObject.SetActive(false);
+        if (authStatusText != null) authStatusText.text = statusMessage;
+    }
+
+    private void OnSendMagicLinkClicked()
+    {
+        string email = emailInput != null ? emailInput.text.Trim() : "";
+        if (string.IsNullOrEmpty(email) || !email.Contains("@"))
+        {
+            if (authStatusText != null) authStatusText.text = "Please enter a valid email address.";
+            return;
+        }
+
+        StartCoroutine(RequestMagicLinkRoutine(email));
+    }
+
+    private IEnumerator RequestMagicLinkRoutine(string email)
+    {
+        if (sendLinkBtn != null) sendLinkBtn.interactable = false;
+        if (authStatusText != null) authStatusText.text = "Sending login link...";
+
+        string endpoint = $"{GetServerBaseUrl()}/teen-patti-api/auth/magic-link";
+        string body = $"{{\"email\":\"{email.Replace("\"", "")}\"}}";
+
+        using (UnityWebRequest req = new UnityWebRequest(endpoint, "POST"))
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(body);
+            req.uploadHandler = new UploadHandlerRaw(bytes);
+            req.downloadHandler = new DownloadHandlerBuffer();
+            req.SetRequestHeader("Content-Type", "application/json");
+            yield return req.SendWebRequest();
+
+            if (sendLinkBtn != null) sendLinkBtn.interactable = true;
+
+            if (req.result == UnityWebRequest.Result.Success)
+            {
+                MagicLinkResponse res = JsonUtility.FromJson<MagicLinkResponse>(req.downloadHandler.text);
+                if (res != null && res.ok)
+                {
+                    if (res.emailSent)
+                    {
+                        authStatusText.text = $"Login link sent to {email}! Check your inbox (valid 15 min).";
+                    }
+                    else if (!string.IsNullOrEmpty(res.token))
+                    {
+                        pendingDevToken = res.token;
+                        authStatusText.text = "Link generated! Click below to enter Lobby (SMTP not set on server yet).";
+                        if (devLoginBtn != null) devLoginBtn.gameObject.SetActive(true);
+                    }
+                    yield break;
+                }
+            }
+
+            if (authStatusText != null)
+            {
+                authStatusText.text = "Could not reach auth server. Try again or check connection.";
+            }
+        }
+    }
+
+    private IEnumerator VerifyMagicTokenRoutine(string token)
+    {
+        string endpoint = $"{GetServerBaseUrl()}/teen-patti-api/auth/verify";
+        string body = $"{{\"token\":\"{token.Replace("\"", "")}\"}}";
+
+        using (UnityWebRequest req = new UnityWebRequest(endpoint, "POST"))
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(body);
+            req.uploadHandler = new UploadHandlerRaw(bytes);
+            req.downloadHandler = new DownloadHandlerBuffer();
+            req.SetRequestHeader("Content-Type", "application/json");
+            yield return req.SendWebRequest();
+
+            if (req.result == UnityWebRequest.Result.Success)
+            {
+                VerifyResponse res = JsonUtility.FromJson<VerifyResponse>(req.downloadHandler.text);
+                if (res != null && res.ok && !string.IsNullOrEmpty(res.sessionToken))
+                {
+                    PlayerPrefs.SetString(SessionTokenKey, res.sessionToken);
+                    PlayerPrefs.SetString(SessionEmailKey, res.email);
+                    PlayerPrefs.SetString(SessionNameKey, res.playerName);
+                    PlayerPrefs.SetString(SessionExpiryKey, res.expiresAt.ToString());
+                    PlayerPrefs.Save();
+
+                    if (nameInput != null && !string.IsNullOrEmpty(res.playerName))
+                    {
+                        nameInput.text = res.playerName;
+                    }
+
+                    ShowLobby();
+                    ShowToast($"Logged in as {res.email} (8h session)");
+                    yield break;
+                }
+            }
+
+            ShowAuthPanel("Login link expired or invalid. Request a new link below.");
+        }
+    }
+
+    private void Logout()
+    {
+        PlayerPrefs.DeleteKey(SessionTokenKey);
+        PlayerPrefs.DeleteKey(SessionEmailKey);
+        PlayerPrefs.DeleteKey(SessionNameKey);
+        PlayerPrefs.DeleteKey(SessionExpiryKey);
+        PlayerPrefs.Save();
+        ShowAuthPanel("Signed out. Enter your email to receive a new login link.");
+    }
+
+    private static string ExtractQueryParam(string url, string key)
+    {
+        if (string.IsNullOrEmpty(url)) return "";
+        int qIdx = url.IndexOf('?');
+        if (qIdx < 0) return "";
+        string query = url.Substring(qIdx + 1);
+        foreach (string pair in query.Split('&'))
+        {
+            string[] kv = pair.Split('=');
+            if (kv.Length == 2 && kv[0] == key)
+            {
+                return Uri.UnescapeDataString(kv[1]);
+            }
+        }
+        return "";
     }
 
     public void RenderRoom(RoomState state, bool revealAll, int[] localCards, string localRank)
@@ -307,6 +527,34 @@ public class TeenPattiUIManager : MonoBehaviour
         GameObject bg = CreatePanel("TableFeltBg", root, new Color(0.04f, 0.18f, 0.11f, 1f));
         StretchFull(bg.GetComponent<RectTransform>());
 
+        // ---------------- PASSWORDLESS AUTH PANEL ----------------
+        authPanel = CreatePanel("AuthPanel", root, new Color(0.03f, 0.09f, 0.07f, 0.98f));
+        StretchFull(authPanel.GetComponent<RectTransform>());
+
+        GameObject authCard = CreatePanel("AuthCard", authPanel.transform, new Color(0.07f, 0.20f, 0.14f, 0.98f));
+        SetAnchors(authCard.GetComponent<RectTransform>(), 0.5f, 0.5f, 0.5f, 0.5f, Vector2.zero, new Vector2(740f, 480f));
+
+        TextMeshProUGUI authTitle = CreateTMP("AuthTitle", authCard.transform, "TEEN PATTI POKER", 44, FontStyles.Bold, new Color(1f, 0.86f, 0.34f, 1f));
+        SetAnchors(authTitle.rectTransform, 0.5f, 1f, 0.5f, 1f, new Vector2(0f, -32f), new Vector2(660f, 58f));
+        authTitle.alignment = TextAlignmentOptions.Center;
+
+        TextMeshProUGUI authSub = CreateTMP("AuthSub", authCard.transform, "Passwordless Email Login · 8-Hour Session", 22, FontStyles.Normal, new Color(0.76f, 0.94f, 0.86f, 1f));
+        SetAnchors(authSub.rectTransform, 0.5f, 1f, 0.5f, 1f, new Vector2(0f, -92f), new Vector2(640f, 34f));
+        authSub.alignment = TextAlignmentOptions.Center;
+
+        emailInput = CreateInputField("EmailInput", authCard.transform, "Enter your email (e.g. you@example.com)...", "", new Vector2(0f, 32f), new Vector2(560f, 58f));
+
+        authStatusText = CreateTMP("AuthStatus", authCard.transform, "", 20, FontStyles.Normal, new Color(0.92f, 0.96f, 0.94f, 1f));
+        SetAnchors(authStatusText.rectTransform, 0.5f, 0.5f, 0.5f, 0.5f, new Vector2(0f, -44f), new Vector2(640f, 54f));
+        authStatusText.alignment = TextAlignmentOptions.Center;
+
+        sendLinkBtn = CreateButton("SendMagicLinkBtn", authCard.transform, "Send Login Link", new Vector2(0f, 102f), new Vector2(280f, 56f),
+            new Color(0.14f, 0.62f, 0.38f, 1f), OnSendMagicLinkClicked);
+
+        devLoginBtn = CreateButton("DevMagicLoginBtn", authCard.transform, "Open Magic Link →", new Vector2(0f, 32f), new Vector2(280f, 52f),
+            new Color(0.85f, 0.62f, 0.12f, 1f), () => StartCoroutine(VerifyMagicTokenRoutine(pendingDevToken)));
+        devLoginBtn.gameObject.SetActive(false);
+
         // ---------------- LOBBY PANEL ----------------
         lobbyPanel = CreatePanel("LobbyPanel", root, new Color(0.03f, 0.09f, 0.07f, 0.96f));
         StretchFull(lobbyPanel.GetComponent<RectTransform>());
@@ -322,7 +570,7 @@ public class TeenPattiUIManager : MonoBehaviour
         SetAnchors(sub.rectTransform, 0.5f, 1f, 0.5f, 1f, new Vector2(0f, -96f), new Vector2(640f, 34f));
         sub.alignment = TextAlignmentOptions.Center;
 
-        nameInput = CreateInputField("PlayerNameInput", lobbyCard.transform, "Enter Your Name...", $"Player_{Random.Range(1000, 9999)}", new Vector2(0f, 92f), new Vector2(540f, 54f));
+        nameInput = CreateInputField("PlayerNameInput", lobbyCard.transform, "Enter Your Name...", $"Player_{UnityEngine.Random.Range(1000, 9999)}", new Vector2(0f, 92f), new Vector2(540f, 54f));
         serverUrlInput = CreateInputField("ServerUrlInput", lobbyCard.transform, "Socket.IO Server URL...", "https://games.industriallogicmagic.com", new Vector2(0f, 22f), new Vector2(540f, 54f));
 
         lobbyStatusText = CreateTMP("LobbyStatus", lobbyCard.transform, "", 22, FontStyles.Normal, new Color(0.92f, 0.96f, 0.94f, 1f));
@@ -338,6 +586,9 @@ public class TeenPattiUIManager : MonoBehaviour
         startNowButton = CreateButton("StartNowBtn", lobbyCard.transform, "Start Now with AI →", new Vector2(0f, 34f), new Vector2(290f, 54f),
             new Color(0.85f, 0.62f, 0.12f, 1f), () => activeController?.StartNow());
         startNowButton.gameObject.SetActive(false);
+
+        Button logoutBtn = CreateButton("LogoutBtn", lobbyCard.transform, "Sign Out", new Vector2(280f, 34f), new Vector2(130f, 44f),
+            new Color(0.42f, 0.18f, 0.20f, 1f), Logout);
 
         // ---------------- TABLE PANEL ----------------
         tablePanel = CreatePanel("TablePanel", root, Color.clear);

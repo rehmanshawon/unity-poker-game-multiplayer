@@ -1,10 +1,15 @@
 const express = require('express');
 const http = require('http');
+const crypto = require('crypto');
 const cors = require('cors');
+const nodemailer = require('nodemailer');
 const { Server } = require('socket.io');
 
 const PORT = process.env.PORT || 3001;
 const SOCKET_PATH = process.env.SOCKET_PATH || '/teen-patti-socket';
+const PUBLIC_GAME_URL = process.env.PUBLIC_GAME_URL || 'https://games.industriallogicmagic.com/teen-patti-poker/';
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
+const MAGIC_LINK_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_SEATS = 4;
 const BOOT_AMOUNT = 20;
 const INITIAL_CHIPS = 2000;
@@ -12,10 +17,90 @@ const MATCHMAKING_SECONDS = 8;
 
 const BOT_NAMES = ['Aarav', 'Priya', 'Vikram', 'Meera', 'Kabir', 'Ananya'];
 
+const magicTokens = new Map(); // token -> { email, expiresAt }
+const sessions = new Map(); // sessionToken -> { email, playerName, expiresAt }
+
+const mailTransporter =
+  process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS
+    ? nodemailer.createTransport({
+        host: process.env.SMTP_HOST,
+        port: Number(process.env.SMTP_PORT || 587),
+        secure: Number(process.env.SMTP_PORT || 587) === 465,
+        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+      })
+    : null;
+
 const app = express();
 app.use(cors());
+app.use(express.json());
 app.get('/health', (_req, res) => {
-  res.json({ ok: true, service: 'teen-patti-poker', rooms: rooms.size });
+  res.json({ ok: true, service: 'teen-patti-poker', rooms: rooms.size, smtpConfigured: Boolean(mailTransporter) });
+});
+
+app.post('/api/auth/magic-link', async (req, res) => {
+  const email = String((req.body && req.body.email) || '').trim().toLowerCase();
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ ok: false, error: 'Please enter a valid email address.' });
+  }
+
+  const token = crypto.randomBytes(24).toString('hex');
+  magicTokens.set(token, { email, expiresAt: Date.now() + MAGIC_LINK_TTL_MS });
+  const magicLink = `${PUBLIC_GAME_URL}?token=${token}`;
+
+  if (mailTransporter) {
+    try {
+      await mailTransporter.sendMail({
+        from: process.env.SMTP_FROM || process.env.SMTP_USER,
+        to: email,
+        subject: 'Your Teen Patti Poker Login Link',
+        text: `Click to enter the Teen Patti Poker Lobby (valid for 15 minutes):\n\n${magicLink}\n\nYour session will remain active for 8 hours.`,
+        html: `<p>Click below to enter the <strong>Teen Patti Poker</strong> Lobby (valid for 15 minutes):</p><p><a href="${magicLink}">${magicLink}</a></p><p>Once logged in, your session stays active for <strong>8 hours</strong>.</p>`
+      });
+      return res.json({ ok: true, emailSent: true, message: 'Login link sent to your email.' });
+    } catch (err) {
+      console.error('[Auth] SMTP send error:', err.message);
+      return res.status(500).json({ ok: false, error: 'Failed to send email. Check SMTP settings.' });
+    }
+  }
+
+  console.log(`[Auth] Magic login link for ${email}: ${magicLink}`);
+  return res.json({
+    ok: true,
+    emailSent: false,
+    devMagicLink: magicLink,
+    token,
+    message: 'SMTP not configured on server yet — use the instant login link below.'
+  });
+});
+
+app.post('/api/auth/verify', (req, res) => {
+  const token = String((req.body && req.body.token) || '').trim();
+  const record = magicTokens.get(token);
+  if (!record || Date.now() > record.expiresAt) {
+    magicTokens.delete(token);
+    return res.status(401).json({ ok: false, error: 'Login link is invalid or expired.' });
+  }
+
+  magicTokens.delete(token);
+  const sessionToken = crypto.randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const playerName = record.email.split('@')[0].slice(0, 18) || 'Player';
+  sessions.set(sessionToken, { email: record.email, playerName, expiresAt });
+
+  return res.json({ ok: true, sessionToken, email: record.email, playerName, expiresAt });
+});
+
+app.get('/api/auth/session', (req, res) => {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ')
+    ? authHeader.slice(7).trim()
+    : String(req.query.sessionToken || '').trim();
+  const session = sessions.get(token);
+  if (!session || Date.now() > session.expiresAt) {
+    sessions.delete(token);
+    return res.status(401).json({ valid: false });
+  }
+  return res.json({ valid: true, email: session.email, playerName: session.playerName, expiresAt: session.expiresAt });
 });
 
 const server = http.createServer(app);
