@@ -95,6 +95,17 @@ public class TeenPattiUIManager : MonoBehaviour
     private ITeenPattiGameController activeController;
     private Coroutine toastCoroutine;
 
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+    private static void EnsureTeenPattiLoaded()
+    {
+        if (FindAnyObjectByType<TeenPattiUIManager>() == null)
+        {
+            GameObject obj = new GameObject("TeenPattiUIManager");
+            obj.AddComponent<TeenPattiUIManager>();
+            SocketIOManager.EnsureExists();
+        }
+    }
+
     private sealed class SeatSlotUI
     {
         public GameObject Root;

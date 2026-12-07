@@ -38,7 +38,7 @@ public class SocketIOManager : MonoBehaviour
         if (Instance != null) return Instance;
         GameObject obj = new GameObject("SocketIOManager");
         Instance = obj.AddComponent<SocketIOManager>();
-        DontDestroyOnLoad(obj);
+        if (Application.isPlaying) DontDestroyOnLoad(obj);
         return Instance;
     }
 
@@ -51,7 +51,7 @@ public class SocketIOManager : MonoBehaviour
         }
         Instance = this;
         gameObject.name = "SocketIOManager";
-        DontDestroyOnLoad(gameObject);
+        if (Application.isPlaying) DontDestroyOnLoad(gameObject);
     }
 
     public void Connect(string serverUrl, string path = DefaultSocketPath)
